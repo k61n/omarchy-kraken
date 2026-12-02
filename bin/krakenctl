@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 PROFILES_FILE = Path(__file__).resolve().parent.parent / "profiles.json"
@@ -126,32 +127,33 @@ def save_state(**changes):
     os.replace(tmp, STATE_FILE)
 
 
-def liquidctl(*args, still_wanted=None):
-    """Run one liquidctl command. With `still_wanted`, skip it (returning False) if
-    that check fails once the device lock is held."""
+@contextmanager
+def device_lock():
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w") as lock:
+        # Serialize device commands and any corresponding changes to saved state.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def liquidctl(*args):
+    """Run one liquidctl command with the device lock held by the caller."""
     model = detect_model()
     if model is None:
         raise KrakenError("no supported Kraken cooler found")
     # Sysfs hwmon writes need root, so go through hidraw/USB (granted to the
     # seat user by liquidctl's udev rule) instead of the kernel driver.
     command = ["liquidctl", "--match", model["match"], "--direct-access", *args]
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "w") as lock:
-        # The device can't take overlapping commands, and uploads take seconds.
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if still_wanted is not None and not still_wanted():
-            return False
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=LIQUIDCTL_TIMEOUT_SEC)
-        except FileNotFoundError:
-            raise KrakenError("liquidctl is not installed (sudo pacman -S liquidctl)")
-        except subprocess.TimeoutExpired:
-            raise KrakenError(f"liquidctl timed out: {' '.join(args)}")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=LIQUIDCTL_TIMEOUT_SEC)
+    except FileNotFoundError:
+        raise KrakenError("liquidctl is not installed (sudo pacman -S liquidctl)")
+    except subprocess.TimeoutExpired:
+        raise KrakenError(f"liquidctl timed out: {' '.join(args)}")
     # liquidctl logs some failures, like a rejected LCD upload, yet still exits 0.
     errors = [line for line in result.stderr.splitlines() if line.startswith("ERROR")]
     if result.returncode != 0 or errors:
         raise KrakenError(errors[-1] if errors else f"liquidctl failed: {' '.join(args)}")
-    return True
 
 
 def apply_profile(name):
@@ -234,12 +236,16 @@ def remove_unused_images(keep=None):
             image.unlink(missing_ok=True)
 
 
-def set_image(source):
-    screen = prepare_image(source)
-    # Saved before applying, so the info screen loop sees the switch and stops uploading.
-    save_state(screen=screen)
+def set_screen(screen):
+    """Apply and save a screen selection with the device lock held."""
     apply_screen(screen)
-    remove_unused_images(keep=screen["path"])
+    save_state(screen=screen)
+    remove_unused_images(keep=screen.get("path"))
+
+
+def set_image(source):
+    with device_lock():
+        set_screen(prepare_image(source))
 
 
 _accent_cache = {}
@@ -354,16 +360,16 @@ def render_info(values, target, lcd_size):
 
 
 def upload_info(values):
-    """Render and upload the info screen, unless another screen was chosen meanwhile."""
+    """Render and upload the info screen with the device lock held."""
     model = detect_model()
     if model is None:
         raise KrakenError("no supported Kraken cooler found")
     try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="omarchy-kraken-info-", dir=RUNTIME_DIR) as directory:
             path = Path(directory) / "screen.gif"
             render_info(values, path, model["lcd"])
-            return liquidctl("set", "lcd", "screen", "gif", str(path),
-                             still_wanted=lambda: load_state()["screen"]["mode"] == "info")
+            liquidctl("set", "lcd", "screen", "gif", str(path))
     except OSError as error:
         raise KrakenError(f"can't prepare the info screen: {error}") from error
 
@@ -404,7 +410,10 @@ def info_loop():
                 continue
         last_upload = time.monotonic()
         try:
-            if upload_info(values):
+            with device_lock():
+                if load_state()["screen"]["mode"] != "info":
+                    continue
+                upload_info(values)
                 shown = values
             failing = False
         except KrakenError as error:
@@ -415,12 +424,13 @@ def info_loop():
 
 def restore(attempts=RESTORE_ATTEMPTS):
     """Reapply saved settings, waiting for the device and its seat ACL to appear."""
-    state = load_state()
     for attempt in range(1, attempts + 1):
         try:
-            liquidctl("initialize")
-            apply_profile(state["profile"])
-            apply_screen(state["screen"])
+            with device_lock():
+                state = load_state()
+                liquidctl("initialize")
+                apply_profile(state["profile"])
+                apply_screen(state["screen"])
             return
         except KrakenError:
             if attempt == attempts:
@@ -555,16 +565,15 @@ def cmd_status(_args):
 
 
 def cmd_profile(args):
-    apply_profile(args.name)
-    save_state(profile=args.name)
+    with device_lock():
+        apply_profile(args.name)
+        save_state(profile=args.name)
 
 
 def cmd_screen(args):
     if args.action in ("liquid", "info"):
-        # Saved before applying, so the info screen loop sees the switch first.
-        save_state(screen={"mode": args.action})
-        apply_screen({"mode": args.action})
-        remove_unused_images()
+        with device_lock():
+            set_screen({"mode": args.action})
     elif args.action == "set":
         if not args.path:
             raise KrakenError("screen set needs a file path")
