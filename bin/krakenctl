@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 PROFILES_FILE = Path(__file__).resolve().parent.parent / "profiles.json"
@@ -35,6 +35,7 @@ DEFAULT_STATE = {"profile": "auto", "screen": {"mode": "liquid"}}
 # in a fresh LCD memory bucket each time, and when the 24 MB fill up it wipes
 # them all, flashing the liquid screen. A GIF of this screen is ~13 KB, so once
 # the 16 buckets are in use liquidctl just alternates between two of them.
+INFO_UPLOAD_STATE = RUNTIME_DIR / "omarchy-kraken-info-upload.json"
 INFO_POLL_SEC = 2
 INFO_MIN_UPLOAD_SEC = 10  # at most one upload per this many seconds
 # Readings wobble by a degree all the time, so a 1 °C change waits this long;
@@ -373,6 +374,22 @@ def upload_info(values):
     except OSError as error:
         raise KrakenError(f"can't prepare the info screen: {error}") from error
 
+    # The CLI, restore, and watcher share this record under the device lock.
+    # A missing or unreadable record only costs an extra refresh.
+    with suppress(OSError):
+        INFO_UPLOAD_STATE.write_text(json.dumps({"values": values, "time": time.monotonic()}))
+
+
+def last_info_upload():
+    try:
+        upload = json.loads(INFO_UPLOAD_STATE.read_text())
+        values, timestamp = upload["values"], upload["time"]
+        if isinstance(values, dict) and isinstance(timestamp, (int, float)):
+            return values, timestamp
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None, float("-inf")
+
 
 def big_change(old, new):
     for key, value in new.items():
@@ -387,36 +404,36 @@ def big_change(old, new):
 
 def info_loop():
     """Keep the info screen current: upload when a shown value changes, rate-limited."""
-    shown, last_upload, failing = None, float("-inf"), False
+    retry_after, failing = float("-inf"), False
     while True:
         time.sleep(INFO_POLL_SEC)
         if load_state()["screen"]["mode"] != "info":
-            shown = None  # upload straight away when switched back
+            retry_after, failing = float("-inf"), False
             continue
         sensors = read_sensors()
         if sensors is None:
             continue  # cooler asleep or unplugged; restore redraws it when it's back
         values = info_values(sensors)
-        if values == shown:
-            continue
-        # Theme switches are rare and should show at once, so they skip the rate
-        # limits (unless uploads are failing, to avoid retrying every poll).
-        theme_switch = shown is not None and values["accent"] != shown["accent"] and not failing
-        since = time.monotonic() - last_upload
-        if not theme_switch:
-            if since < INFO_MIN_UPLOAD_SEC:
-                continue
-            if shown is not None and since < INFO_SMALL_CHANGE_SEC and not big_change(shown, values):
-                continue
-        last_upload = time.monotonic()
         try:
             with device_lock():
                 if load_state()["screen"]["mode"] != "info":
                     continue
+                shown, last_upload = last_info_upload()
+                now = time.monotonic()
+                if values == shown or now < retry_after:
+                    continue
+                # Theme switches skip the normal limits, with the same retry backoff as other updates.
+                theme_switch = shown is not None and values["accent"] != shown.get("accent") and not failing
+                since = now - last_upload
+                if not theme_switch:
+                    if since < INFO_MIN_UPLOAD_SEC:
+                        continue
+                    if shown is not None and since < INFO_SMALL_CHANGE_SEC and not big_change(shown, values):
+                        continue
                 upload_info(values)
-                shown = values
             failing = False
         except KrakenError as error:
+            retry_after = time.monotonic() + INFO_MIN_UPLOAD_SEC
             if not failing:  # log once per run of failures, not every poll
                 print(f"info screen update failed: {error}", file=sys.stderr, flush=True)
             failing = True
@@ -428,6 +445,9 @@ def restore(attempts=RESTORE_ATTEMPTS):
         try:
             with device_lock():
                 state = load_state()
+                # Initialization can reset the display even if the restore subsequently fails.
+                with suppress(OSError):
+                    INFO_UPLOAD_STATE.unlink(missing_ok=True)
                 liquidctl("initialize")
                 apply_profile(state["profile"])
                 apply_screen(state["screen"])
