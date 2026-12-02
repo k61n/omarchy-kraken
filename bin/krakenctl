@@ -36,6 +36,7 @@ DEFAULT_STATE = {"profile": "auto", "screen": {"mode": "liquid"}}
 # them all, flashing the liquid screen. A GIF of this screen is ~13 KB, so once
 # the 16 buckets are in use liquidctl just alternates between two of them.
 INFO_UPLOAD_STATE = RUNTIME_DIR / "omarchy-kraken-info-upload.json"
+INFO_PREVIEW = RUNTIME_DIR / "omarchy-kraken-info-preview.gif"
 INFO_POLL_SEC = 2
 INFO_MIN_UPLOAD_SEC = 10  # at most one upload per this many seconds
 # Readings wobble by a degree all the time, so a 1 °C change waits this long;
@@ -371,6 +372,9 @@ def upload_info(values):
             path = Path(directory) / "screen.gif"
             render_info(values, path, model["lcd"])
             liquidctl("set", "lcd", "screen", "gif", str(path))
+            # Publish the same frame to the panel only after the device accepts it.
+            with suppress(OSError):
+                path.replace(INFO_PREVIEW)
     except OSError as error:
         raise KrakenError(f"can't prepare the info screen: {error}") from error
 
@@ -448,6 +452,8 @@ def restore(attempts=RESTORE_ATTEMPTS):
                 # Initialization can reset the display even if the restore subsequently fails.
                 with suppress(OSError):
                     INFO_UPLOAD_STATE.unlink(missing_ok=True)
+                with suppress(OSError):
+                    INFO_PREVIEW.unlink(missing_ok=True)
                 liquidctl("initialize")
                 apply_profile(state["profile"])
                 apply_screen(state["screen"])
@@ -576,11 +582,16 @@ def read_sensors():
 def cmd_status(_args):
     state = load_state()
     profiles = load_profiles()
+    screen = state["screen"]
+    if screen["mode"] == "info":
+        with suppress(OSError):
+            revision = INFO_PREVIEW.stat().st_mtime_ns
+            screen = {**screen, "preview": f"{INFO_PREVIEW.as_uri()}?v={revision}"}
     print(json.dumps({
         "sensors": read_sensors(),
         "profile": state["profile"],
         "profiles": [{"id": key, "label": value["label"]} for key, value in profiles.items()],
-        "screen": state["screen"],
+        "screen": screen,
     }))
 
 

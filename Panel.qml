@@ -362,19 +362,21 @@ Panel {
 
             Text {
               anchors.centerIn: parent
-              visible: root.screen.mode === "liquid" || root.screen.mode === "info"
-              text: !root.sensors ? root.thermometerIcon
-                : root.screen.mode === "info" && root.sensors.cpu !== null ? root.sensors.cpu.toFixed(0) + "°"
-                : root.sensors.liquid.toFixed(0) + "°"
+              visible: root.screen.mode === "liquid"
+                || (root.screen.mode === "info" && stillPreview.status !== Image.Ready)
+              text: root.screen.mode === "info" ? root.infoIcon
+                : root.sensors ? root.sensors.liquid.toFixed(0) + "°" : root.thermometerIcon
               color: "white"
               font.family: root.fontFamily
               font.pixelSize: Style.font.display
             }
 
             Image {
+              id: stillPreview
               anchors.fill: parent
-              visible: root.screen.mode === "static"
-              source: visible ? "file://" + root.screen.path : ""
+              source: root.screen.mode === "static" ? "file://" + root.screen.path
+                : root.screen.mode === "info" ? root.screen.preview || "" : ""
+              visible: source.toString() !== ""
               fillMode: Image.PreserveAspectCrop
               asynchronous: true
               cache: false
