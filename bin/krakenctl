@@ -276,7 +276,7 @@ def info_values(sensors):
     """What the info screen shows; a new image is only sent when this changes."""
     whole = lambda value: None if value is None else round(value)
     return {"cpu": whole(sensors["cpu"]), "gpu": whole(sensors["gpu"]), "liquid": whole(sensors["liquid"]),
-            "accent": theme_accent()}
+            "accent": theme_accent() if INFO_LAYOUT == "omarchy" else None}
 
 
 def font_file(style):
