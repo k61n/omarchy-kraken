@@ -10,6 +10,10 @@ An Omarchy bar widget for NZXT Kraken Z (Z53, Z63, Z73) and Kraken 2023 Elite co
   Subject to [Kraken 2023 Elite firmware limits](#kraken-2023-elite-lcd-firmware).
 - Saved settings are reapplied at login and after resume.
 
+| Custom image | System info |
+| --- | --- |
+| <img src="docs/kraken-panel.gif" width="390" alt="Kraken panel with live sensors, cooling profiles, and an animated GIF preview"> | <img src="docs/kraken-system-info.gif" width="390" alt="System info LCD preview with a rising CPU temperature and a gauge that fills under load"> |
+
 ## Install
 
 Install the dependencies:
